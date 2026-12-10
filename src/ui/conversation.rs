@@ -4735,14 +4735,16 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     let near_top = output.state.clamped_offset().y < 80.0;
     // Only a transcript the reader scrolled up through is their ask; a short
     // chat, one still on its way to the end, or one the unread divider left
-    // near its top (#1375) is not.
+    // near its top (#1375) is not. Tab focus alone is not movement, but wheel
+    // and keyboard scrolling while focused are the reader's ask.
     let explicit = reader_moved
         && asks_phone_at_top(
             near_top,
             fits,
             scroll_to_bottom,
             focus::focused(ui.ctx(), Stop::HistoryLink),
-            moved_now,
+            reader_scrolled,
+            key_scroll.is_some() || pending_scroll.is_some(),
         );
     // A reader reaching the top while an automatic request waits claims it.
     let claim = fetching && explicit && !fetching_explicit;
@@ -4804,18 +4806,6 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             );
         }
     }
-}
-
-/// Whether reaching the top asks the phone for history. A Tab reveal of the
-/// history link is not reader movement, even if the reader had scrolled earlier.
-fn asks_phone_at_top(
-    near_top: bool,
-    fits: bool,
-    scroll_to_bottom: bool,
-    link_focused: bool,
-    reader_moved_now: bool,
-) -> bool {
-    near_top && !fits && !scroll_to_bottom && !(link_focused && !reader_moved_now)
 }
 
 /// The disc behind a message's react or reply button: opaque, so the chat's
@@ -4887,6 +4877,22 @@ fn top_of_history(
     });
 }
 
+/// Whether reaching the top of the transcript asks the phone for older
+/// history. A scroll there is the reader's ask; the reveal of a link focused
+/// with Tab is not, and only activating that link is (#842).
+fn asks_phone_at_top(
+    near_top: bool,
+    fits: bool,
+    scroll_to_bottom: bool,
+    link_focused: bool,
+    reader_scrolled: bool,
+    keyboard_scrolled: bool,
+) -> bool {
+    near_top
+        && !fits
+        && !scroll_to_bottom
+        && !(link_focused && !reader_scrolled && !keyboard_scrolled)
+}
 /// Whether the top of the transcript may offer the reader a link to ask the
 /// phone: with Fetch older history off nothing asks on its own, and an empty
 /// or short chat has nothing to scroll (#842).
@@ -13064,16 +13070,6 @@ fn chat_of(chat: &ChatId) -> &str {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn tab_reveal_does_not_request_phone_history() {
-        assert!(super::asks_phone_at_top(true, false, false, false, true));
-        assert!(!super::asks_phone_at_top(true, false, false, true, false));
-        assert!(super::asks_phone_at_top(true, false, false, true, true));
-        assert!(!super::asks_phone_at_top(false, false, false, false, true));
-        assert!(!super::asks_phone_at_top(true, true, false, false, true));
-        assert!(!super::asks_phone_at_top(true, false, true, false, true));
-    }
-
     /// A participant named like a placeholder of the header's line goes in
     /// as they are, whoever else is typing or recording.
     #[test]
@@ -14915,6 +14911,34 @@ END:VCARD"
         });
     }
 
+    /// A link focused with Tab reveals itself at the top of the transcript,
+    /// but that reveal is not the reader scrolling: only activating the link
+    /// asks the phone, while a real scroll there still does (#842).
+    #[test]
+    fn a_focused_link_is_not_a_reader_scroll() {
+        assert!(super::asks_phone_at_top(true, false, false, false, false, false));
+        assert!(
+            !super::asks_phone_at_top(true, false, false, true, false, false),
+            "the Tab reveal is not an ask"
+        );
+        assert!(
+            super::asks_phone_at_top(true, false, false, true, false, true),
+            "Home while the link is focused still is"
+        );
+        assert!(
+            super::asks_phone_at_top(true, false, false, true, true, false),
+            "a wheel scroll while the link is focused still is"
+        );
+        assert!(!super::asks_phone_at_top(false, false, false, false, true, true));
+        assert!(
+            !super::asks_phone_at_top(true, true, false, false, true, true),
+            "a short chat does not scroll"
+        );
+        assert!(
+            !super::asks_phone_at_top(true, false, true, false, true, true),
+            "the view is pinned to the end"
+        );
+    }
     #[test]
     fn the_footer_paints_a_star_mark_when_the_message_is_starred() {
         let ctx = egui::Context::default();
