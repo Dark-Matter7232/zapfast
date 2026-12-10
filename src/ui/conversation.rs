@@ -4736,7 +4736,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // Only a transcript the reader scrolled up through is their ask; a short
     // chat, one still on its way to the end, or one the unread divider left
     // near its top (#1375) is not.
-    let explicit = near_top && !fits && !scroll_to_bottom && reader_moved;
+    let explicit = reader_moved
+        && asks_phone_at_top(
+            near_top,
+            fits,
+            scroll_to_bottom,
+            focus::focused(ui.ctx(), Stop::HistoryLink),
+            moved_now,
+        );
     // A reader reaching the top while an automatic request waits claims it.
     let claim = fetching && explicit && !fetching_explicit;
     if !held_place
@@ -4797,6 +4804,18 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             );
         }
     }
+}
+
+/// Whether reaching the top asks the phone for history. A Tab reveal of the
+/// history link is not reader movement, even if the reader had scrolled earlier.
+fn asks_phone_at_top(
+    near_top: bool,
+    fits: bool,
+    scroll_to_bottom: bool,
+    link_focused: bool,
+    reader_moved_now: bool,
+) -> bool {
+    near_top && !fits && !scroll_to_bottom && !(link_focused && !reader_moved_now)
 }
 
 /// The disc behind a message's react or reply button: opaque, so the chat's
@@ -13045,6 +13064,16 @@ fn chat_of(chat: &ChatId) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tab_reveal_does_not_request_phone_history() {
+        assert!(super::asks_phone_at_top(true, false, false, false, true));
+        assert!(!super::asks_phone_at_top(true, false, false, true, false));
+        assert!(super::asks_phone_at_top(true, false, false, true, true));
+        assert!(!super::asks_phone_at_top(false, false, false, false, true));
+        assert!(!super::asks_phone_at_top(true, true, false, false, true));
+        assert!(!super::asks_phone_at_top(true, false, true, false, true));
+    }
+
     /// A participant named like a placeholder of the header's line goes in
     /// as they are, whoever else is typing or recording.
     #[test]
@@ -14830,29 +14859,55 @@ END:VCARD"
                 complete: true,
                 ..Conversation::default()
             };
-            let draw = |ctx: &egui::Context, conversation: &Conversation| {
-                let mut actions = Vec::new();
-                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    top_of_history(ui, view, conversation, &mut actions);
-                });
-                output.textures_delta.clear();
-                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
-            };
-            draw(&ctx, &conversation);
+            let draw =
+                |ctx: &egui::Context, conversation: &Conversation, events: Vec<egui::Event>| {
+                    let mut actions = Vec::new();
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| top_of_history(ui, view, conversation, &mut actions),
+                    );
+                    output.textures_delta.clear();
+                    (
+                        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                        actions,
+                    )
+                };
+            draw(&ctx, &conversation, Vec::new());
             let link = focus::stops(&ctx)
                 .into_iter()
                 .find_map(|(stop, id)| (stop == Stop::HistoryLink).then_some(id))
                 .expect("the link is reachable with Tab");
             ctx.memory_mut(|memory| memory.request_focus(link));
             ctx.data_mut(|data| data.insert_temp(theme::keyboard_focus_id(), true));
-            draw(&ctx, &conversation);
+            let (_, actions) = draw(&ctx, &conversation, Vec::new());
+            assert!(
+                focus::focused(&ctx, Stop::HistoryLink),
+                "the link keeps the focus Tab gave it"
+            );
+            assert!(actions.is_empty(), "focus alone does not ask the phone");
             assert!(
                 view.keyboard_navigation.get(),
                 "a link focused with Tab unpins the view from the newest message"
             );
 
+            let enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, actions) = draw(&ctx, &conversation, vec![enter]);
+            assert!(
+                matches!(actions.as_slice(), [Action::FetchOlder(chat)] if chat == &view.chat.id),
+                "Enter on the focused link asks"
+            );
+
             conversation.phone_answered = Some(std::time::Instant::now());
-            let delay = draw(&ctx, &conversation);
+            let (delay, _) = draw(&ctx, &conversation, Vec::new());
             assert!(
                 delay <= Duration::from_secs(6),
                 "the frame wakes no later than the cooldown's end: {delay:?}"
