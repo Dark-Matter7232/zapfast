@@ -1,0 +1,84 @@
+name: Windows MSI
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - .github/workflows/windows-msi.yml
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - rust-toolchain.toml
+      - src/**
+      - assets/**
+      - README.md
+      - LICENSE
+      - THIRD-PARTY-NOTICES.md
+      - native-packages.yaml
+      - packaging/windows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  msi:
+    name: MSI (${{ matrix.arch }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-pc-windows-msvc
+            package: windows-amd64
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            package: windows-arm64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build ZapFast
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: '4.0'
+      - name: Install native-packages
+        run: gem install native-packages --version 0.16.1 --no-document
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wixPath = "$env:USERPROFILE\.dotnet\tools"
+          $env:Path += ";$wixPath"
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wixPath | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$').Matches[0].Groups[1].Value
+          $target = "${{ matrix.target }}"
+          $payload = "dist\windows-input-$target"
+          New-Item -ItemType Directory -Force $payload | Out-Null
+          Copy-Item "target\$target\release\zapfast.exe", README.md, LICENSE, `
+            THIRD-PARTY-NOTICES.md, packaging\windows\zapfast-installer.txt $payload
+          native-packages build --version $version --target ${{ matrix.package }} `
+            --defer-recipes --output "$env:RUNNER_TEMP\windows-packages"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist\msi | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\windows-packages\packages\${{ matrix.package }}\msi\*.msi" dist\msi\
+          Get-ChildItem dist\msi\*.msi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zapfast-windows-msi-${{ matrix.arch }}
+          path: dist/msi/*.msi
+          if-no-files-found: error
